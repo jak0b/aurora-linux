@@ -2268,6 +2268,18 @@ impl RootV27_2 {
                        sensors: u64, inventory: u64) -> Result {
         let pwr = &graph.dyncfg.pwr;
         let cfg = graph.cfg;
+        let target_override = crate::module_parameters::g13_v27_2_perf_tgt_utilization.value();
+        if target_override > 100 {
+            return Err(EINVAL);
+        }
+        let perf_tgt_utilization = if cfg.gpu_gen == hw::GpuGen::G13 && target_override != 0 {
+            dev_info!((*graph.dev).as_ref(),
+                      "GPU: G13 firmware 27.2 target utilization {}% -> {}%\n",
+                      pwr.perf_tgt_utilization, target_override);
+            target_override
+        } else {
+            pwr.perf_tgt_utilization
+        };
         let base = &graph.initdata.runtime_pointers;
         let max_state = (pwr.perf_states.len() as u32 - 1) * 100;
         for offset in [0x222c, 0x2880] {
@@ -2363,7 +2375,7 @@ impl RootV27_2 {
             (0xabc, a.max_pstate_scaled_4), (0xacc, a.max_power_3),
             (0xad8, samples), (0x2200, a.unk_6fc.to_bits()),
             (0xa48, max_state),
-            (0xb38, a.perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
+            (0xb38, perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
             (0xb44, a.perf_boost_ce_step), (0xb48, a.perf_reset_iters),
             (0xb4c, 1), (0xb50, a.unk_774), (0xb54, a.unk_778),
             (0xb58, a.perf_filter_drop_threshold),
@@ -2372,7 +2384,7 @@ impl RootV27_2 {
             (0xb74, a.perf_integral_min_clamp.to_bits()), (0xb78, a.unk_79c.to_bits()),
             (0xb84, a.boost_state_unk_k.to_bits()), (0xb88, a.base_pstate_scaled_2),
             (0xb8c, a.max_pstate_scaled_5), (0xb90, a.base_pstate_scaled_3),
-            (0xb9c, a.perf_tgt_utilization_2), (0xbd0, a.base_pstate_scaled_4),
+            (0xb9c, perf_tgt_utilization), (0xbd0, a.base_pstate_scaled_4),
             (0x2204, a.pwr_min_duty_cycle_2.to_bits()), (0x2208, a.max_pstate_scaled_6.to_bits()),
             (0x220c, pwr.max_freq_mhz),
             (0x22b0, a.unk_8a8.to_bits()), (0x22c0, a.pwr_min_duty_cycle_4),

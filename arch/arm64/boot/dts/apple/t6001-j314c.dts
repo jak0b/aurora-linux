@@ -24,6 +24,15 @@
 };
 
 /*
+ * Experimental render-governor tuning for linux#6652: firmware 27.2 held
+ * renders at state 1/6 with 49-74% busy against the inherited 85% target.
+ * Keep this J314c-only until the A/B is validated on hardware.
+ */
+&gpu {
+	apple,perf-tgt-utilization = <45>;
+};
+
+/*
  * The driver keeps this SoC's sleep untested: deep sleep needs
  * apple_sleep.deep=1 and stops before the commit unless
  * apple_sleep.untested_commit=1.
