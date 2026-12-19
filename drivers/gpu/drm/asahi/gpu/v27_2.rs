@@ -781,6 +781,29 @@ impl RootV27_2 {
             && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
+    /// The firmware-owned render queue cursors used to correlate host flights with GPU progress.
+    /// This is a read-only cache invalidation and memory snapshot; it does not touch MMIO.
+    fn render_progress(&self, dm: usize) -> Result<(u32, u32, u32, u32)> {
+        let queue = self.render_queues.get(dm).ok_or(EINVAL)?;
+        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
+        crate::pgtable::clean_invalidate_poc(queue.queue.as_slice().as_ptr(), 0x90);
+        crate::pgtable::poc_barrier();
+        Ok((
+            Self::word(&queue.positions, 0x40)?,
+            Self::word(&queue.positions, 0x30)?,
+            Self::word(&queue.positions, 0)?,
+            Self::word(&queue.queue, 0x74)?,
+        ))
+    }
+
+    /// Emit bounded render queue cursors and the firmware operating-point record.
+    pub(crate) fn log_render_sample(&self, dev: &device::Device, sample: u32, limit: u32) {
+        dev_info!(dev,
+            "GPU render cursors {}/{}: tiler head/fetched/retired/scheduler={:?} fragment head/fetched/retired/scheduler={:?}\n",
+            sample, limit, self.render_progress(TILER), self.render_progress(FRAGMENT));
+        self.log_perf(dev);
+    }
+
     fn log_queue(
         dev: &device::Device, name: &str, positions: &fw::types::GpuArray<u8>,
         queue: &fw::types::GpuArray<u8>, stamp: &event::Event,
