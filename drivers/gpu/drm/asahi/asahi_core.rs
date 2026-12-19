@@ -296,6 +296,10 @@ module! {
             default: 0,
             description: "G13 firmware 27.2 test override for GPU target utilization (0: use device tree, 1..100: override)",
         },
+        g13_v27_2_perf_log_samples: u32 {
+            default: 0,
+            description: "G13 firmware 27.2 diagnostic: maximum firmware performance samples while GPU queues are backlogged (0: off; 100 ms interval)",
+        },
         g15_plus_support: i32 {
             default: -1,
             description: "M3+ (G15-G18) binding (-1=auto: off with DRM_AURORA, 0=off, 1=on)",
