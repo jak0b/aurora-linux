@@ -1012,6 +1012,9 @@ struct State {
     /// Opt-in, rate-limited firmware performance samples for G13 firmware 27.2.
     perf_log_last: Option<Instant<Monotonic>>,
     perf_log_samples: u32,
+    /// Opt-in, rate-limited render queue/command samples for G13 firmware 27.2.
+    render_log_last: Option<Instant<Monotonic>>,
+    render_log_samples: u32,
     /// Packets with a command the firmware stopped (`blame`), with their VM job guard, kept
     /// for the rest of the boot: the firmware may still reach that memory. Allocated with
     /// `g14_v27_2_abi::QUARANTINE_LIMIT` places at start, so keeping one never allocates.
@@ -2410,6 +2413,56 @@ impl Runtime {
                 );
             }
         }
+        let render_log_limit = crate::module_parameters::g13_v27_2_render_log_samples
+            .value()
+            .min(512);
+        if render_log_limit > state.render_log_samples {
+            let pending_render = state.pending.first().and_then(|pending| {
+                match pending.packet.commands.get(pending.index) {
+                    Some(Command::Render { command, .. }) => {
+                        Some((pending.packet.owner, command.flags))
+                    }
+                    _ => None,
+                }
+            });
+            let render_backlogged = pending_render.is_some()
+                && (!state.rendering.is_empty() || state.pending.len() > 1);
+            let now = Instant::<Monotonic>::now();
+            if render_backlogged
+                && state.render_log_last.is_none_or(|last| now - last >= Delta::from_millis(100))
+            {
+                state.render_log_last = Some(now);
+                state.render_log_samples += 1;
+                let sample = state.render_log_samples;
+                state.root.log_render_sample(&self.dev, sample, render_log_limit);
+                if let Some((owner, flags)) = pending_render {
+                    let fragment_barriers =
+                        uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                    dev_info!(self.dev,
+                        "GPU render backlog {}/{}: pending {} compute-inflight {} render-inflight {} submitted {} retired {}; next owner={} pid={} flags={:#x} fragment-barrier-bit={:#x}\n",
+                        sample, render_log_limit, state.pending.len(), state.inflight.len(),
+                        state.rendering.len(), state.submitted, state.retired, owner.process(),
+                        owner.pid, flags, flags & fragment_barriers);
+                }
+                for flight in state.rendering.iter() {
+                    if let Some(Command::Render { command, .. }) =
+                        flight.packet.commands.get(flight.index)
+                    {
+                        let fragment_barriers =
+                            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                        let fragment = match flight.fragment {
+                            FragmentFlight::Pending(_) => "pending",
+                            FragmentFlight::Published(_) => "published",
+                        };
+                        dev_info!(self.dev,
+                            "GPU render flight: owner={} pid={} command={} flags={:#x} fragment-barrier-bit={:#x} fragment={} tiler-target={:#x}\n",
+                            flight.packet.owner.process(), flight.packet.owner.pid,
+                            flight.index, command.flags, command.flags & fragment_barriers,
+                            fragment, flight.tiler_target);
+                    }
+                }
+            }
+        }
         if let Some((error, slot)) = state.firmware_error.take() {
             match self.recover(state, error, slot) {
                 Ok(true) => {}
@@ -3078,6 +3131,8 @@ impl Backend {
             events_read: 0,
             perf_log_last: None,
             perf_log_samples: 0,
+            render_log_last: None,
+            render_log_samples: 0,
             kept,
             kept_compute: KVec::new(),
             kept_renders: KVec::new(),
