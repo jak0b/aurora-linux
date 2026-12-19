@@ -883,6 +883,26 @@ impl RootV27_2 {
         self.log_perf(dev);
     }
 
+    /// Log a bounded sample of the firmware's performance decision while a G13 queue is
+    /// backlogged. This reads firmware-owned memory only; the default sample limit is zero.
+    pub(crate) fn log_perf_sample(
+        &self,
+        dev: &device::Device,
+        pending: usize,
+        compute_inflight: usize,
+        render_inflight: usize,
+        submitted: u64,
+        retired: u64,
+        sample: u32,
+        limit: u32,
+    ) {
+        if self.graph.cfg.gpu_gen != hw::GpuGen::G13 { return; }
+        dev_info!(dev,
+            "GPU perf sample {}/{}: pending {} compute-inflight {} render-inflight {} submitted {} retired {}\n",
+            sample, limit, pending, compute_inflight, render_inflight, submitted, retired);
+        self.log_perf(dev);
+    }
+
     /// One word of `a` as the firmware last wrote it back to memory.
     fn fresh_word(a: &fw::types::GpuArray<u8>, at: usize) -> Result<u32> {
         let word = a.as_slice().get(at..at + 4).ok_or(EINVAL)?;
@@ -945,7 +965,7 @@ impl RootV27_2 {
                 return;
             }
         };
-        dev_err!(dev,
+        dev_info!(dev,
             "GPU perf: state {} cs {} mode {} floor {} ceiling {} target {} ({} {}) util {} ({} {}) cap {} ({} {}) governor {} pi {:#x} busy {}% power {} mW avg {} mW caps power {} ppm {} ptd {} loss {}% seq {}{}\n",
             w[STATE], w[CS_STATE], w[MODE], w[FLOOR], w[CEILING], w[TARGET], w[REASON],
             perf_reason(w[REASON]), w[UTIL_VALUE], w[UTIL_REASON], perf_reason(w[UTIL_REASON]),

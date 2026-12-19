@@ -1009,6 +1009,9 @@ struct State {
     /// Kind words of the last event ring records read, and how many were read in all.
     events: [u32; EVENT_HISTORY],
     events_read: u64,
+    /// Opt-in, rate-limited firmware performance samples for G13 firmware 27.2.
+    perf_log_last: Option<Instant<Monotonic>>,
+    perf_log_samples: u32,
     /// Packets with a command the firmware stopped (`blame`), with their VM job guard, kept
     /// for the rest of the boot: the firmware may still reach that memory. Allocated with
     /// `g14_v27_2_abi::QUARANTINE_LIMIT` places at start, so keeping one never allocates.
@@ -2382,6 +2385,31 @@ impl Runtime {
             self.fail_all(state, err);
             return;
         }
+        let queued = state.pending.len() >= 2
+            || state.inflight.len() >= 2
+            || state.rendering.len() >= 2
+            || (!state.pending.is_empty()
+                && (!state.inflight.is_empty() || !state.rendering.is_empty()));
+        let perf_log_limit = crate::module_parameters::g13_v27_2_perf_log_samples
+            .value()
+            .min(512);
+        if queued && perf_log_limit > state.perf_log_samples {
+            let now = Instant::<Monotonic>::now();
+            if state.perf_log_last.is_none_or(|last| now - last >= Delta::from_millis(100)) {
+                state.perf_log_last = Some(now);
+                state.perf_log_samples += 1;
+                state.root.log_perf_sample(
+                    &self.dev,
+                    state.pending.len(),
+                    state.inflight.len(),
+                    state.rendering.len(),
+                    state.submitted,
+                    state.retired,
+                    state.perf_log_samples,
+                    perf_log_limit,
+                );
+            }
+        }
         if let Some((error, slot)) = state.firmware_error.take() {
             match self.recover(state, error, slot) {
                 Ok(true) => {}
@@ -3048,6 +3076,8 @@ impl Backend {
             ledger: g14_v27_2_abi::RecoveryLedger::default(),
             events: [0; EVENT_HISTORY],
             events_read: 0,
+            perf_log_last: None,
+            perf_log_samples: 0,
             kept,
             kept_compute: KVec::new(),
             kept_renders: KVec::new(),
