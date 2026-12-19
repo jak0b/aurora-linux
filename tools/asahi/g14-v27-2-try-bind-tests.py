@@ -1087,6 +1087,7 @@ fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> 
 struct Notify {{
     wakes: AtomicUsize,
     retries: AtomicUsize,
+    retire_retries: AtomicUsize,
     detached: AtomicBool,
     messages: AtomicU64,
 }}
@@ -1095,6 +1096,7 @@ impl Notify {{
         Arc::new(Self {{
             wakes: AtomicUsize::new(0),
             retries: AtomicUsize::new(0),
+            retire_retries: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
             messages: AtomicU64::new(0),
         }})
@@ -1107,6 +1109,11 @@ impl Notify {{
     fn retry(&self) {{
         if !self.detached.load(Ordering::SeqCst) {{
             self.retries.fetch_add(1, Ordering::SeqCst);
+        }}
+    }}
+    fn retry_retirement(&self) {{
+        if !self.detached.load(Ordering::SeqCst) {{
+            self.retire_retries.fetch_add(1, Ordering::SeqCst);
         }}
     }}
     fn detach(&self) -> Option<()> {{
@@ -1294,6 +1301,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    retire_retry: DelayedWork,
 }}
 
 impl Runtime {{
@@ -1356,6 +1364,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            retire_retry: DelayedWork,
         }})
     }}
 

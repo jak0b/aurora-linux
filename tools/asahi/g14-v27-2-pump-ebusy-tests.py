@@ -75,6 +75,7 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const STOP_DRAIN_MS:'),
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
         extract_line(g14_src, 'const RESOURCE_RETRY_MS:'),
+        extract_line(g14_src, 'const RETIRE_RETRY_MS:'),
         extract_line(g14_src, 'const EVENT_HISTORY:'),
         extract_line(g14_src, 'const RENDER_DATA_MASTERS:'),
     ])
@@ -1009,6 +1010,7 @@ fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> 
 struct Notify {{
     wakes: AtomicUsize,
     retries: AtomicUsize,
+    retire_retries: AtomicUsize,
     detached: AtomicBool,
     messages: AtomicU64,
 }}
@@ -1017,6 +1019,7 @@ impl Notify {{
         Arc::new(Self {{
             wakes: AtomicUsize::new(0),
             retries: AtomicUsize::new(0),
+            retire_retries: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
             messages: AtomicU64::new(0),
         }})
@@ -1029,6 +1032,11 @@ impl Notify {{
     fn retry(&self) {{
         if !self.detached.load(Ordering::SeqCst) {{
             self.retries.fetch_add(1, Ordering::SeqCst);
+        }}
+    }}
+    fn retry_retirement(&self) {{
+        if !self.detached.load(Ordering::SeqCst) {{
+            self.retire_retries.fetch_add(1, Ordering::SeqCst);
         }}
     }}
     fn detach(&self) -> Option<()> {{
@@ -1204,6 +1212,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    retire_retry: DelayedWork,
     render_recovery_logs: AtomicUsize,
 }}
 
@@ -1265,6 +1274,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            retire_retry: DelayedWork,
             render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
@@ -1439,27 +1449,28 @@ fn test_compute_tail_retirement_without_another_notification() {{
         (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
     }};
 
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0, "submission needs no timer");
+    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 0, "submission needs no resource timer");
+    assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 0, "submission needs no retirement timer");
     // The only wakeup arrives before the second stamp or cursor update.
     stamp.store(0x100, Ordering::SeqCst);
     retired.store(1, Ordering::SeqCst);
     rt.service();
     assert_eq!(rt.state.lock().as_ref().unwrap().inflight.len(), 1);
     assert!(pkt.outcome().is_none(), "the first command cannot release the packet");
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1, "late tail needs another service pass");
+    assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 1, "late tail needs a prompt service pass");
 
     // A delayed pass sees the second stamp but still cannot release the packet.
     stamp.store(0x200, Ordering::SeqCst);
-    advance_ms(RESOURCE_RETRY_MS as i64);
+    advance_ms(RETIRE_RETRY_MS as i64);
     rt.service();
     assert!(pkt.outcome().is_none(), "a stamp alone cannot release the packet");
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
+    assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 2);
 
     retired.store(2, Ordering::SeqCst);
-    advance_ms(RESOURCE_RETRY_MS as i64);
+    advance_ms(RETIRE_RETRY_MS as i64);
     rt.service();
     assert_eq!(pkt.outcome(), Some(Ok(())));
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2, "stop polling once drained");
+    assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 2, "stop polling once drained");
 
     // A subsequent batch retires in one pass without arming more delayed work.
     let next = Packet::compute(mmu::Vm::new(4), 2);
@@ -1468,7 +1479,7 @@ fn test_compute_tail_retirement_without_another_notification() {{
     retired.store(4, Ordering::SeqCst);
     rt.service();
     assert_eq!(next.outcome(), Some(Ok(())));
-    assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 2);
+    assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 2);
     assert!(rt.healthy());
 }}
 

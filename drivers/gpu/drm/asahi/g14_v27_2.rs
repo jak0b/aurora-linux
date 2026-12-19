@@ -156,6 +156,12 @@ const RETIRE_WAIT_US: i64 = 2000;
 const RESOURCE_RETRY_MS: u32 = 10;
 /// Work item for the poll. Ordinary firmware notifications can still queue immediate work.
 const RETRY_WORK: u64 = 1;
+/// Temporary mitigation for #6652: firmware can advance the retirement cursor without a follow-up
+/// notification, leaving short queues on the slower resource-poll interval. Remove when cursor
+/// advancement has a reliable wakeup path.
+const RETIRE_RETRY_MS: u32 = 1;
+/// Keep completion polling independent of slower resource retries.
+const RETIRE_RETRY_WORK: u64 = 2;
 /// The firmware's recovery handshake (the G16/M3 order and limits): phase 1 follows the error
 /// event within 50 ms; the whole handshake within 1 s; then the stopped work leaves its queue.
 const PHASE1_WAIT_MS: i64 = 50;
@@ -418,6 +424,17 @@ impl Notify {
             if runtime.healthy() && !runtime.deep_sleeping.load(Ordering::Acquire) {
                 let _ = runtime.queue.enqueue_delayed::<Arc<Runtime>, RETRY_WORK>(
                     runtime.clone(), msecs_to_jiffies(RESOURCE_RETRY_MS),
+                );
+            }
+        }
+    }
+
+    /// Completion-cursor lag needs a prompt recheck; resource polling keeps its longer backoff.
+    fn retry_retirement(&self) {
+        if let Some(runtime) = self.runtime.lock().as_ref() {
+            if runtime.healthy() && !runtime.deep_sleeping.load(Ordering::Acquire) {
+                let _ = runtime.queue.enqueue_delayed::<Arc<Runtime>, RETIRE_RETRY_WORK>(
+                    runtime.clone(), msecs_to_jiffies(RETIRE_RETRY_MS),
                 );
             }
         }
@@ -1199,6 +1216,8 @@ pub(crate) struct Runtime {
     work: Work<Runtime>,
     #[pin]
     retry: DelayedWork<Runtime, RETRY_WORK>,
+    #[pin]
+    retire_retry: DelayedWork<Runtime, RETIRE_RETRY_WORK>,
 }
 
 impl_has_work! {
@@ -1217,6 +1236,19 @@ impl_has_delayed_work! {
 }
 
 impl WorkItem<RETRY_WORK> for Runtime {
+    type Pointer = Arc<Runtime>;
+    fn run(this: Arc<Runtime>) {
+        if this.healthy() {
+            this.service();
+        }
+    }
+}
+
+impl_has_delayed_work! {
+    impl HasDelayedWork<Runtime, RETIRE_RETRY_WORK> for Runtime { self.retire_retry }
+}
+
+impl WorkItem<RETIRE_RETRY_WORK> for Runtime {
     type Pointer = Arc<Runtime>;
     fn run(this: Arc<Runtime>) {
         if this.healthy() {
@@ -1903,7 +1935,7 @@ impl Runtime {
             return Err(ETIMEDOUT);
         }
         if late_retry {
-            self.notify.retry();
+            self.notify.retry_retirement();
         }
         Ok(false)
     }
@@ -2446,7 +2478,7 @@ impl Runtime {
             // Recheck the cursor until the queue drains or the command times out.
             // Arm here, before pump publishes fresh work, to keep normal submissions
             // and fully retired batches interrupt driven.
-            self.notify.retry();
+            self.notify.retry_retirement();
             break;
         }
         if !self.healthy() {
@@ -2574,9 +2606,12 @@ impl Runtime {
             self.notify.set_deep_sleeping(self, true);
             drop(guard);
             // Flush any queued retry or service work; `deep_sleeping` keeps new work out.
-            // SAFETY: `self.retry` is an initialized, pinned delayed work item.
+            // SAFETY: Both retry items are initialized, pinned, and no longer queueable.
             unsafe {
                 let work = Work::raw_get(DelayedWork::raw_as_work(&self.retry));
+                let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
+                kernel::bindings::flush_delayed_work(delayed);
+                let work = Work::raw_get(DelayedWork::raw_as_work(&self.retire_retry));
                 let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
                 kernel::bindings::flush_delayed_work(delayed);
             }
@@ -2813,12 +2848,15 @@ impl Runtime {
             // Serialize the last permitted publication with the transition to shutdown.
             self.healthy.store(false, Ordering::Release);
         }
-        // Detach prevents new enqueues. Flush the delayed item before draining the queue,
+        // Detach prevents new enqueues. Flush delayed items before draining the queue,
         // since a pending timer may not have queued its work yet.
         drop(self.notify.detach());
-        // SAFETY: This is the initialized, pinned retry item. It cannot rearm after detach.
+        // SAFETY: Both items are initialized, pinned, and cannot rearm after detach.
         unsafe {
             let work = Work::raw_get(DelayedWork::raw_as_work(&self.retry));
+            let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
+            kernel::bindings::flush_delayed_work(delayed);
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.retire_retry));
             let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
             kernel::bindings::flush_delayed_work(delayed);
         }
@@ -2943,6 +2981,7 @@ impl Backend {
                 idle <- new_condvar!("g14_v27_2::Runtime::idle"),
                 work <- new_work!("g14_v27_2::Runtime::work"),
                 retry <- new_delayed_work!("g14_v27_2::Runtime::retry"),
+                retire_retry <- new_delayed_work!("g14_v27_2::Runtime::retire_retry"),
             }), GFP_KERNEL)) {
             Ok(runtime) => runtime,
             Err(e) => {
