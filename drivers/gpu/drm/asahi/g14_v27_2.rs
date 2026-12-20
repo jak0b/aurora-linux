@@ -1009,15 +1009,6 @@ struct State {
     /// Kind words of the last event ring records read, and how many were read in all.
     events: [u32; EVENT_HISTORY],
     events_read: u64,
-    /// Opt-in, rate-limited firmware performance samples for G13 firmware 27.2.
-    perf_log_last: Option<Instant<Monotonic>>,
-    perf_log_samples: u32,
-    /// Opt-in, rate-limited render queue/command samples for G13 firmware 27.2.
-    render_log_last: Option<Instant<Monotonic>>,
-    render_log_samples: u32,
-    /// Opt-in, rate-limited decisions from the render overlap gates in `pump()`.
-    overlap_log_last: Option<Instant<Monotonic>>,
-    overlap_log_samples: u32,
     /// Packets with a command the firmware stopped (`blame`), with their VM job guard, kept
     /// for the rest of the boot: the firmware may still reach that memory. Allocated with
     /// `g14_v27_2_abi::QUARANTINE_LIMIT` places at start, so keeping one never allocates.
@@ -1276,54 +1267,6 @@ impl PinnedDrop for Runtime {
 }
 
 impl Runtime {
-    /// Log one bounded, opt-in snapshot of the exact render-overlap decision made by `pump()`.
-    /// Queue IDs are per-logical-DRM-queue and deliberately avoid exposing kernel addresses.
-    fn log_render_overlap(
-        &self,
-        state: &mut State,
-        packet: &Arc<Packet>,
-        index: usize,
-        flags: u32,
-        predecessor: Option<(crate::m3::m3_submit::Owner, usize, u64)>,
-        same_queue: bool,
-        gate: &str,
-        tiler: Option<(u32, u32, u32, Option<u32>)>,
-    ) {
-        let limit = crate::module_parameters::g13_v27_2_render_log_samples.value().min(512);
-        if limit <= state.overlap_log_samples
-            || (state.pending.len() < 2 && state.rendering.is_empty())
-        {
-            return;
-        }
-        let now = Instant::<Monotonic>::now();
-        if state.overlap_log_last.is_some_and(|last| now - last < Delta::from_millis(100)) {
-            return;
-        }
-        state.overlap_log_last = Some(now);
-        state.overlap_log_samples += 1;
-
-        let pending_queue = packet.render_queue.as_ref().map_or(0, |queue| queue.id());
-        let previous_owner = predecessor.map(|(owner, _, _)| owner);
-        let previous_owner_name = previous_owner.as_ref().map_or("none", |owner| owner.process());
-        let (_, previous_pid, previous_index, previous_queue) =
-            predecessor.map_or((None, 0, 0, 0), |(owner, command, queue)| {
-                (Some(owner), owner.pid, command, queue)
-            });
-        let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-        let barrier = if flags & fragment_barriers != 0 { "yes" } else { "no" };
-        let same_queue = if same_queue { "yes" } else { "no" };
-        let (tiler_target, tiler_retired, expected_stamp, observed_stamp) =
-            tiler.unwrap_or((0, 0, 0, None));
-        let stamp_read = if observed_stamp.is_some() { "yes" } else { "no" };
-        dev_info!(self.dev,
-            "GPU render overlap {}/{}: gate={} pending={} pid={} command={} queue={} flags={:#x} barrier={} predecessor={} pid={} command={} queue={} same_queue={} render-inflight={} compute-inflight={} tiler_target={} tiler_retired={} expected_stamp={:#x} observed_stamp={:#x} stamp_read={}\n",
-            state.overlap_log_samples, limit, gate, packet.owner.process(), packet.owner.pid,
-            index, pending_queue, flags, barrier,
-            previous_owner_name, previous_pid, previous_index, previous_queue, same_queue,
-            state.rendering.len(), state.inflight.len(), tiler_target, tiler_retired,
-            expected_stamp, observed_stamp.unwrap_or(0), stamp_read);
-    }
-
     pub(crate) fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
     /// Runs the service once more: the DRM scheduler's job timeout calls this, so a command the
@@ -1592,73 +1535,29 @@ impl Runtime {
             }
             let command = packet.commands[index];
             let paired = matches!(command, Command::Render { .. });
-            let predecessor_info = state.rendering.last().map(|previous| {
-                (
-                    previous.packet.owner,
-                    previous.index,
-                    previous.packet.render_queue.as_ref().map_or(0, |queue| queue.id()),
-                )
-            });
-            let same_queue = state.rendering.last().is_some_and(|previous| {
-                previous.packet.render_queue.as_ref()
-                    .zip(packet.render_queue.as_ref())
-                    .is_some_and(|(previous, current)| Arc::ptr_eq(previous, current))
-            });
             if paired && !state.inflight.is_empty() {
                 state.waiting_ring = None;
-                if let Command::Render { command, .. } = command {
-                    self.log_render_overlap(state, &packet, index, command.flags,
-                        predecessor_info, same_queue, "compute-inflight", None);
-                }
                 return;
             }
             let predecessor = if let Some(previous) = state.rendering.last() {
                 let Command::Render { command, .. } = command else { return; };
                 let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                let gate = if state.rendering.len() >= RENDER_DATA_MASTERS {
-                    Some("render-flight-limit")
-                } else if !same_queue {
-                    Some("different-queue")
-                } else if !matches!(previous.fragment, FragmentFlight::Published(_)) {
-                    Some("predecessor-fragment-not-published")
-                } else if previous.doomed.is_some() {
-                    Some("predecessor-doomed")
-                } else if previous.publication_error.is_some() {
-                    Some("predecessor-publication-error")
-                } else if command.flags & fragment_barriers == 0 {
-                    Some("fragment-barriers-disabled")
-                } else {
-                    None
-                };
-                if let Some(gate) = gate {
-                    self.log_render_overlap(state, &packet, index, command.flags,
-                        predecessor_info, same_queue, gate, None);
+                let same_queue = previous.packet.render_queue.as_ref()
+                    .zip(packet.render_queue.as_ref())
+                    .is_some_and(|(previous, current)| Arc::ptr_eq(previous, current));
+                if state.rendering.len() >= RENDER_DATA_MASTERS
+                    || !same_queue
+                    || !matches!(previous.fragment, FragmentFlight::Published(_))
+                    || previous.doomed.is_some()
+                    || previous.publication_error.is_some()
+                    || command.flags & fragment_barriers == 0
+                {
                     return;
                 }
-                match state.root.render_done_detail(TILER, previous.tiler_target) {
-                    Ok((true, _, Some(observed))) if observed >= previous.stamps[TILER] => {
-                        Some(previous.stamps[FRAGMENT])
-                    }
-                    Ok((false, retired, _)) => {
-                        self.log_render_overlap(state, &packet, index, command.flags,
-                            predecessor_info, same_queue, "predecessor-tiler-cursor-pending",
-                            Some((previous.tiler_target, retired, previous.stamps[TILER].raw(), None)));
-                        // Temporary mitigation for #6652: as on the compute queue, the firmware
-                        // can retire this cursor without a follow-up notification. Recheck the
-                        // admission promptly instead of waiting for an unrelated wakeup.
+                match state.root.render_done(TILER, previous.tiler_target, previous.stamps[TILER]) {
+                    Ok(true) => Some(previous.stamps[FRAGMENT]),
+                    Ok(false) => {
                         self.notify.retry_retirement();
-                        return;
-                    }
-                    Ok((true, retired, Some(observed))) => {
-                        self.log_render_overlap(state, &packet, index, command.flags,
-                            predecessor_info, same_queue, "predecessor-tiler-event-stamp-pending",
-                            Some((previous.tiler_target, retired, previous.stamps[TILER].raw(),
-                                  Some(observed.raw()))));
-                        self.notify.retry_retirement();
-                        return;
-                    }
-                    Ok((true, _, None)) => {
-                        self.fail_all(state, EIO);
                         return;
                     }
                     Err(e) => {
@@ -1673,10 +1572,6 @@ impl Runtime {
                 Ok(None) => {
                     state.waiting_bind = None;
                     state.waiting_ring = None;
-                    if let Command::Render { command, .. } = command {
-                        self.log_render_overlap(state, &packet, index, command.flags,
-                            predecessor_info, same_queue, "command-pool-no-slots", None);
-                    }
                     return;
                 }
                 Err(err) => {
@@ -1694,12 +1589,6 @@ impl Runtime {
                     return;
                 }
             };
-            if let Command::Render { command, .. } = command {
-                self.log_render_overlap(state, &packet, index, command.flags,
-                    predecessor_info, same_queue,
-                    if predecessor.is_some() { "overlap-ready" } else { "first-render-ready" },
-                    None);
-            }
             let last = index + 1 == packet.commands.len();
             let result = match command {
                 Command::Compute(control) =>
@@ -2496,81 +2385,6 @@ impl Runtime {
             self.fail_all(state, err);
             return;
         }
-        let queued = state.pending.len() >= 2
-            || state.inflight.len() >= 2
-            || state.rendering.len() >= 2
-            || (!state.pending.is_empty()
-                && (!state.inflight.is_empty() || !state.rendering.is_empty()));
-        let perf_log_limit = crate::module_parameters::g13_v27_2_perf_log_samples
-            .value()
-            .min(512);
-        if queued && perf_log_limit > state.perf_log_samples {
-            let now = Instant::<Monotonic>::now();
-            if state.perf_log_last.is_none_or(|last| now - last >= Delta::from_millis(100)) {
-                state.perf_log_last = Some(now);
-                state.perf_log_samples += 1;
-                state.root.log_perf_sample(
-                    &self.dev,
-                    state.pending.len(),
-                    state.inflight.len(),
-                    state.rendering.len(),
-                    state.submitted,
-                    state.retired,
-                    state.perf_log_samples,
-                    perf_log_limit,
-                );
-            }
-        }
-        let render_log_limit = crate::module_parameters::g13_v27_2_render_log_samples
-            .value()
-            .min(512);
-        if render_log_limit > state.render_log_samples {
-            let pending_render = state.pending.first().and_then(|pending| {
-                match pending.packet.commands.get(pending.index) {
-                    Some(Command::Render { command, .. }) => {
-                        Some((pending.packet.owner, command.flags))
-                    }
-                    _ => None,
-                }
-            });
-            let render_backlogged = pending_render.is_some()
-                && (!state.rendering.is_empty() || state.pending.len() > 1);
-            let now = Instant::<Monotonic>::now();
-            if render_backlogged
-                && state.render_log_last.is_none_or(|last| now - last >= Delta::from_millis(100))
-            {
-                state.render_log_last = Some(now);
-                state.render_log_samples += 1;
-                let sample = state.render_log_samples;
-                state.root.log_render_sample(&self.dev, sample, render_log_limit);
-                if let Some((owner, flags)) = pending_render {
-                    let fragment_barriers =
-                        uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                    dev_info!(self.dev,
-                        "GPU render backlog {}/{}: pending {} compute-inflight {} render-inflight {} submitted {} retired {}; next owner={} pid={} flags={:#x} fragment-barrier-bit={:#x}\n",
-                        sample, render_log_limit, state.pending.len(), state.inflight.len(),
-                        state.rendering.len(), state.submitted, state.retired, owner.process(),
-                        owner.pid, flags, flags & fragment_barriers);
-                }
-                for flight in state.rendering.iter() {
-                    if let Some(Command::Render { command, .. }) =
-                        flight.packet.commands.get(flight.index)
-                    {
-                        let fragment_barriers =
-                            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                        let fragment = match flight.fragment {
-                            FragmentFlight::Pending(_) => "pending",
-                            FragmentFlight::Published(_) => "published",
-                        };
-                        dev_info!(self.dev,
-                            "GPU render flight: owner={} pid={} command={} flags={:#x} fragment-barrier-bit={:#x} fragment={} tiler-target={:#x}\n",
-                            flight.packet.owner.process(), flight.packet.owner.pid,
-                            flight.index, command.flags, command.flags & fragment_barriers,
-                            fragment, flight.tiler_target);
-                    }
-                }
-            }
-        }
         if let Some((error, slot)) = state.firmware_error.take() {
             match self.recover(state, error, slot) {
                 Ok(true) => {}
@@ -3237,12 +3051,6 @@ impl Backend {
             ledger: g14_v27_2_abi::RecoveryLedger::default(),
             events: [0; EVENT_HISTORY],
             events_read: 0,
-            perf_log_last: None,
-            perf_log_samples: 0,
-            render_log_last: None,
-            render_log_samples: 0,
-            overlap_log_last: None,
-            overlap_log_samples: 0,
             kept,
             kept_compute: KVec::new(),
             kept_renders: KVec::new(),

@@ -763,8 +763,9 @@ impl RootV27_2 {
         (queue.info(self.render_states[dm]), queue.event.current_noncoherent())
     }
 
-    /// The retired-cursor result and sampled cursor; commands stopped for recovery may not stamp.
-    fn render_retired_state(&self, dm: usize, target: u32) -> Result<(bool, u32)> {
+    /// Whether the render queue's retired position reached `target`, stamp or not: a command
+    /// the firmware stopped for recovery leaves the queue without writing its stamp.
+    pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
         let queue = &self.render_queues[dm];
         let positions = &queue.positions;
         crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
@@ -772,57 +773,12 @@ impl RootV27_2 {
         let retired = Self::word(positions, 0)?;
         let head = Self::word(positions, 0x40)?;
         let capacity = Self::word(positions, 0x50)?;
-        let reached =
-            g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)?;
-        Ok((reached, retired))
-    }
-
-    /// Whether the render queue's retired position reached `target`, stamp or not.
-    pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
-        Ok(self.render_retired_state(dm, target)?.0)
-    }
-
-    /// The cursor and event-stamp halves of `render_done`, sampled in their normal order.
-    /// The event stamp is read only after the retired cursor reaches the target, as in `render_done`.
-    pub(crate) fn render_done_detail(
-        &self,
-        dm: usize,
-        target: u32,
-    ) -> Result<(bool, u32, Option<event::EventValue>)> {
-        let (retired, cursor) = self.render_retired_state(dm, target)?;
-        if !retired {
-            return Ok((false, cursor, None));
-        }
-        let observed = self.render_queues[dm].event.current_noncoherent();
-        Ok((true, cursor, Some(observed)))
+        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        let (retired, _, observed) = self.render_done_detail(dm, target)?;
-        Ok(retired && observed.is_some_and(|observed| observed >= stamp))
-    }
-
-    /// The firmware-owned render queue cursors used to correlate host flights with GPU progress.
-    /// This is a read-only cache invalidation and memory snapshot; it does not touch MMIO.
-    fn render_progress(&self, dm: usize) -> Result<(u32, u32, u32, u32)> {
-        let queue = self.render_queues.get(dm).ok_or(EINVAL)?;
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
-        crate::pgtable::clean_invalidate_poc(queue.queue.as_slice().as_ptr(), 0x90);
-        crate::pgtable::poc_barrier();
-        Ok((
-            Self::word(&queue.positions, 0x40)?,
-            Self::word(&queue.positions, 0x30)?,
-            Self::word(&queue.positions, 0)?,
-            Self::word(&queue.queue, 0x74)?,
-        ))
-    }
-
-    /// Emit bounded render queue cursors and the firmware operating-point record.
-    pub(crate) fn log_render_sample(&self, dev: &device::Device, sample: u32, limit: u32) {
-        dev_info!(dev,
-            "GPU render cursors {}/{}: tiler head/fetched/retired/scheduler={:?} fragment head/fetched/retired/scheduler={:?}\n",
-            sample, limit, self.render_progress(TILER), self.render_progress(FRAGMENT));
-        self.log_perf(dev);
+        Ok(self.render_retired(dm, target)?
+            && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
     fn log_queue(
@@ -924,26 +880,6 @@ impl RootV27_2 {
         let (snapshot, entries) = self.recovery_snapshot();
         dev_err!(dev, "GPU: recovery generation={:?} phase={:?} snapshot ({} entries) {:x?}\n",
                  generation, phase, entries, &snapshot[..entries.min(snapshot.len())]);
-        self.log_perf(dev);
-    }
-
-    /// Log a bounded sample of the firmware's performance decision while a G13 queue is
-    /// backlogged. This reads firmware-owned memory only; the default sample limit is zero.
-    pub(crate) fn log_perf_sample(
-        &self,
-        dev: &device::Device,
-        pending: usize,
-        compute_inflight: usize,
-        render_inflight: usize,
-        submitted: u64,
-        retired: u64,
-        sample: u32,
-        limit: u32,
-    ) {
-        if self.graph.cfg.gpu_gen != hw::GpuGen::G13 { return; }
-        dev_info!(dev,
-            "GPU perf sample {}/{}: pending {} compute-inflight {} render-inflight {} submitted {} retired {}\n",
-            sample, limit, pending, compute_inflight, render_inflight, submitted, retired);
         self.log_perf(dev);
     }
 
@@ -2332,18 +2268,6 @@ impl RootV27_2 {
                        sensors: u64, inventory: u64) -> Result {
         let pwr = &graph.dyncfg.pwr;
         let cfg = graph.cfg;
-        let target_override = crate::module_parameters::g13_v27_2_perf_tgt_utilization.value();
-        if target_override > 100 {
-            return Err(EINVAL);
-        }
-        let perf_tgt_utilization = if cfg.gpu_gen == hw::GpuGen::G13 && target_override != 0 {
-            dev_info!((*graph.dev).as_ref(),
-                      "GPU: G13 firmware 27.2 target utilization {}% -> {}%\n",
-                      pwr.perf_tgt_utilization, target_override);
-            target_override
-        } else {
-            pwr.perf_tgt_utilization
-        };
         let base = &graph.initdata.runtime_pointers;
         let max_state = (pwr.perf_states.len() as u32 - 1) * 100;
         for offset in [0x222c, 0x2880] {
@@ -2439,7 +2363,7 @@ impl RootV27_2 {
             (0xabc, a.max_pstate_scaled_4), (0xacc, a.max_power_3),
             (0xad8, samples), (0x2200, a.unk_6fc.to_bits()),
             (0xa48, max_state),
-            (0xb38, perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
+            (0xb38, a.perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
             (0xb44, a.perf_boost_ce_step), (0xb48, a.perf_reset_iters),
             (0xb4c, 1), (0xb50, a.unk_774), (0xb54, a.unk_778),
             (0xb58, a.perf_filter_drop_threshold),
@@ -2448,7 +2372,7 @@ impl RootV27_2 {
             (0xb74, a.perf_integral_min_clamp.to_bits()), (0xb78, a.unk_79c.to_bits()),
             (0xb84, a.boost_state_unk_k.to_bits()), (0xb88, a.base_pstate_scaled_2),
             (0xb8c, a.max_pstate_scaled_5), (0xb90, a.base_pstate_scaled_3),
-            (0xb9c, perf_tgt_utilization), (0xbd0, a.base_pstate_scaled_4),
+            (0xb9c, a.perf_tgt_utilization_2), (0xbd0, a.base_pstate_scaled_4),
             (0x2204, a.pwr_min_duty_cycle_2.to_bits()), (0x2208, a.max_pstate_scaled_6.to_bits()),
             (0x220c, pwr.max_freq_mhz),
             (0x22b0, a.unk_8a8.to_bits()), (0x22c0, a.pwr_min_duty_cycle_4),
