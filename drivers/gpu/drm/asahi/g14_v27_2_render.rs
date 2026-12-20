@@ -27,6 +27,9 @@ type Rf = fw::fragment::raw::RunFragmentG14V13_5<'static>;
 type Rf13 = fw::fragment::raw::RunFragmentG13V13_5<'static>;
 type Meta = fw::job::raw::JobMeta;
 
+/// Stable, non-address identifiers for logical render queues in opt-in scheduler diagnostics.
+static NEXT_QUEUE_RENDER_ID: AtomicU64 = AtomicU64::new(1);
+
 const TILECTL_DISABLE_CLUSTERING: u32 = 1 << 0;
 
 /// G14G scene words the driver sets: the user buffer and the statistics.
@@ -67,6 +70,8 @@ struct Binding {
 }
 
 pub(crate) struct QueueRender {
+    /// Diagnostic identity; unlike an address, safe to include in opt-in logs.
+    id: u64,
     graph: Arc<crate::gpu::GpuManagerG14V13_5>,
     buffer: buffer::BufferG14V13_5,
     ualloc: Arc<Mutex<crate::alloc::DefaultAllocator>>,
@@ -141,12 +146,17 @@ impl QueueRender {
     ) -> Result<Self> {
         let buffer = graph.new_render_buffer(ualloc.clone(), ualloc_priv)?;
         Ok(Self {
+            id: NEXT_QUEUE_RENDER_ID.fetch_add(1, Ordering::Relaxed),
             graph,
             buffer,
             ualloc,
             binding: KBox::pin_init(new_mutex!(None), GFP_KERNEL)?,
             last_served: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn last_served(&self) -> u64 {
