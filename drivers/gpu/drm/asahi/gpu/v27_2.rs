@@ -763,9 +763,8 @@ impl RootV27_2 {
         (queue.info(self.render_states[dm]), queue.event.current_noncoherent())
     }
 
-    /// Whether the render queue's retired position reached `target`, stamp or not: a command
-    /// the firmware stopped for recovery leaves the queue without writing its stamp.
-    pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
+    /// The retired-cursor result and sampled cursor; commands stopped for recovery may not stamp.
+    fn render_retired_state(&self, dm: usize, target: u32) -> Result<(bool, u32)> {
         let queue = &self.render_queues[dm];
         let positions = &queue.positions;
         crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
@@ -773,12 +772,34 @@ impl RootV27_2 {
         let retired = Self::word(positions, 0)?;
         let head = Self::word(positions, 0x40)?;
         let capacity = Self::word(positions, 0x50)?;
-        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
+        let reached =
+            g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)?;
+        Ok((reached, retired))
+    }
+
+    /// Whether the render queue's retired position reached `target`, stamp or not.
+    pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
+        Ok(self.render_retired_state(dm, target)?.0)
+    }
+
+    /// The cursor and event-stamp halves of `render_done`, sampled in their normal order.
+    /// The event stamp is read only after the retired cursor reaches the target, as in `render_done`.
+    pub(crate) fn render_done_detail(
+        &self,
+        dm: usize,
+        target: u32,
+    ) -> Result<(bool, u32, Option<event::EventValue>)> {
+        let (retired, cursor) = self.render_retired_state(dm, target)?;
+        if !retired {
+            return Ok((false, cursor, None));
+        }
+        let observed = self.render_queues[dm].event.current_noncoherent();
+        Ok((true, cursor, Some(observed)))
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        Ok(self.render_retired(dm, target)?
-            && self.render_queues[dm].event.current_noncoherent() >= stamp)
+        let (retired, _, observed) = self.render_done_detail(dm, target)?;
+        Ok(retired && observed.is_some_and(|observed| observed >= stamp))
     }
 
     /// The firmware-owned render queue cursors used to correlate host flights with GPU progress.

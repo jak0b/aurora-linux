@@ -302,7 +302,7 @@ module! {
         },
         g13_v27_2_render_log_samples: u32 {
             default: 0,
-            description: "G13 firmware 27.2 diagnostic: maximum render backlog samples with command flags and firmware cursors (0: off; 100 ms interval)",
+            description: "G13 firmware 27.2 diagnostic: maximum render backlog samples with command flags, queue-overlap gates, tiler cursor/event stamps and firmware cursors (0: off; 100 ms interval)",
         },
         g15_plus_support: i32 {
             default: -1,
