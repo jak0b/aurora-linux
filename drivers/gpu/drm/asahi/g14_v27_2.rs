@@ -1643,6 +1643,10 @@ impl Runtime {
                         self.log_render_overlap(state, &packet, index, command.flags,
                             predecessor_info, same_queue, "predecessor-tiler-cursor-pending",
                             Some((previous.tiler_target, retired, previous.stamps[TILER].raw(), None)));
+                        // Temporary mitigation for #6652: as on the compute queue, the firmware
+                        // can retire this cursor without a follow-up notification. Recheck the
+                        // admission promptly instead of waiting for an unrelated wakeup.
+                        self.notify.retry_retirement();
                         return;
                     }
                     Ok((true, retired, Some(observed))) => {
@@ -1650,6 +1654,7 @@ impl Runtime {
                             predecessor_info, same_queue, "predecessor-tiler-event-stamp-pending",
                             Some((previous.tiler_target, retired, previous.stamps[TILER].raw(),
                                   Some(observed.raw()))));
+                        self.notify.retry_retirement();
                         return;
                     }
                     Ok((true, _, None)) => {
