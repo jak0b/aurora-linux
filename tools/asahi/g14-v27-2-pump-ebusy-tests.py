@@ -4,7 +4,7 @@
 
 Extracts and compiles the production G14 27.2 runtime state-machine paths from:
   - drivers/gpu/drm/asahi/g14_v27_2.rs (`EP_DOORBELL`, `COMMAND_TIMEOUT_MS`,
-    `STOP_DRAIN_MS`, `RETIRE_WAIT_US`, `RESOURCE_RETRY_MS`, `FirmwareWait`,
+    `STOP_DRAIN_MS`, `RETIRE_WAIT_US`, `RESOURCE_RETRY_MS`, `RETIRE_RETRY_MS`, `FirmwareWait`,
     `State` helpers including `fail_publication`, `Runtime::{healthy,submit,
     withdraw,fail_all,acknowledge,free_slots,handle_ring_busy,pump,
     publish_compute,publish_render,retire_slot,retire_render,advance,service,
@@ -75,6 +75,7 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const STOP_DRAIN_MS:'),
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
         extract_line(g14_src, 'const RESOURCE_RETRY_MS:'),
+        extract_line(g14_src, 'const RETIRE_RETRY_MS:'),
         extract_line(g14_src, 'const EVENT_HISTORY:'),
         extract_line(g14_src, 'const RENDER_DATA_MASTERS:'),
     ])
@@ -1025,6 +1026,7 @@ fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> 
 struct Notify {{
     wakes: AtomicUsize,
     retries: AtomicUsize,
+    retire_retries: AtomicUsize,
     detached: AtomicBool,
     messages: AtomicU64,
 }}
@@ -1033,6 +1035,7 @@ impl Notify {{
         Arc::new(Self {{
             wakes: AtomicUsize::new(0),
             retries: AtomicUsize::new(0),
+            retire_retries: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
             messages: AtomicU64::new(0),
         }})
@@ -1045,6 +1048,11 @@ impl Notify {{
     fn retry(&self) {{
         if !self.detached.load(Ordering::SeqCst) {{
             self.retries.fetch_add(1, Ordering::SeqCst);
+        }}
+    }}
+    fn retry_retirement(&self) {{
+        if !self.detached.load(Ordering::SeqCst) {{
+            self.retire_retries.fetch_add(1, Ordering::SeqCst);
         }}
     }}
     fn detach(&self) -> Option<()> {{
@@ -1241,6 +1249,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    retire_retry: DelayedWork,
     render_recovery_logs: AtomicUsize,
 }}
 
@@ -1303,6 +1312,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            retire_retry: DelayedWork,
             render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
@@ -2130,6 +2140,60 @@ fn test_render_publishes_early_only_for_same_queue_fragment_waits() {{
     }}
 }}
 
+fn test_render_overlap_rechecks_tiler_retirement_without_notification() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(1);
+    let queue = render::QueueRender::new();
+    let first = Packet::render(vm.clone(), queue.clone());
+    let mut second = Packet::render(vm, queue);
+    Arc::get_mut(&mut second).unwrap().commands[0] = Command::Render {{
+        command: m3::agx_uapi::UapiRenderCommand {{
+            flags: uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+        }},
+        usc: 0x1000,
+    }};
+
+    assert_eq!(rt.submit(first), Ok(()));
+    assert_eq!(rt.submit(second.clone()), Ok(()));
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.rendering.len(), 1);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 1,
+            "blocked overlap must schedule a retirement recheck");
+    }}
+
+    // The first recheck still sees the tiler running, so it must arm another check.
+    advance_ms(RETIRE_RETRY_MS as i64);
+    rt.service();
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.rendering.len(), 1);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 2);
+    }}
+
+    // Firmware advances the tiler cursor without sending another notification. The scheduled
+    // recheck must publish its successor's tiler while the first fragment remains in flight.
+    rt.state.lock().as_ref().unwrap().root.render_done_flags[TILER]
+        .store(true, Ordering::SeqCst);
+    advance_ms(RETIRE_RETRY_MS as i64);
+    rt.service();
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.rendering.len(), 2);
+        assert!(state.pending.is_empty());
+        assert!(matches!(state.rendering[1].fragment, FragmentFlight::Pending(_)));
+        assert_eq!(rt.notify.retire_retries.load(Ordering::SeqCst), 2,
+            "stop rechecking once tiler overlap is admitted");
+    }}
+    assert!(second.outcome().is_none());
+}}
+
 fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     for stopped in [false, true] {{
         reset_clock();
@@ -2311,8 +2375,9 @@ fn main() {{
     test_empty_packet_preserves_same_queue_ordering();
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
+    test_render_overlap_rechecks_tiler_retirement_without_notification();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 22 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 23 cases passed");
 }}
 '''
 
